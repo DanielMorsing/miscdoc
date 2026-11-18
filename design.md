@@ -3,7 +3,7 @@
 Go's prove pass has served us well over the years, but the dominator-based algorithm has some drawbacks:
 
 - constraints that are true over all incoming paths, but are not established in a dominator, get missed. The prototypical example of this is min/max, which we currently handle specially
-  but small variations in code construction can evade our pattern matching. For example:
+  but small variations in code construction can evade our pattern matching. For example, an equivalent min/max construction over a pointer:
   ```
   x := f.field
   if x == nil {
@@ -11,12 +11,10 @@ Go's prove pass has served us well over the years, but the dominator-based algor
   }
   ```
 
-  <!-- TODO: better example -->
-
   The subsequent uses of x will not have any nil checks pruned (by the prove pass at least, we still catch this in late nilcheckelim)
 
 - Induction variables are handled specially. With SIMD variants of loops on the horizon, the constructions that we use for loop variables are liable to change and defeat our pattern matching. 
-  We already have one special case for this in the form of the chunked iteration pattern matcher, but a more general solution would be advantageous.
+  We already have one special case solution for this in the form of the chunked iteration pattern matcher, but a more general solution would be preferable.
 - Values having multiple ranges at different times during the analysis makes either replacing them or tagging them with information for a subset of blocks difficult. The simplifyBlock step
   handles some of these, but the replacements are written ad-hoc. Leveraging our opt pattern matching infrastructure could help us catch more cases. A recent example of this problem
   is https://go.dev/cl/785801
@@ -25,14 +23,14 @@ For these reasons, I propose that we replace the dominator-based algorithm with 
 
 ## Extended SSA
 
-Extended SSA (eSSA) is a form of SSA where uses in conditionals that denote a range or ordering get turned into new copies of said value. These copies can then serve as stand-ins for "Value x at execution point y". For us, this enables two things that help with running abstract interpretation quickly:
+Extended SSA (eSSA) is a form of SSA where uses in conditionals that denote a range or ordering get turned into new copies of said value. These copies can then serve as stand-ins for "Value x at execution point y". For us, this enables two things that help with running range analysis dataflow quickly:
 
-1) The dataflow equations become control-flow independent without giving up precision. For a given value, we can update it in place while solving and we no longer have to worry about either maintaining range or ordering stacks.
+1) The dataflow equations become control-flow independent without giving up precision. For a given value, we can update it's information in place while solving and we no longer have to worry about either maintaining range or ordering stacks.
 2) eSSA enables sparse solutions to dataflow propagation. If a condition is added, or a new range is discovered for a given value via a control, then only the uses that directly depend on this new information will have to be reevaluated.
 
 The tradeoff is that this form needs to be constructed before we can run our analysis. The current prototype I have does this with linear time algorithms only and takes 24.8 microseconds on a function that takes 69.0 microseconds to run the entire prove pass on.
 
-A bonus side effect of these new copies: they have their own storage. Marking them, either via Aux or an array in Func, would allow for later pattern matching in a .rules file
+A bonus of these new copies: they have their own storage. Marking them, either via Aux or an array in Func, would allow for later pattern matching in a .rules file
 
 An example of a `min` function in eSSA form. Conventionally, the copies are sigma or pi operations. Here, we use single-arity phi nodes. 
 
@@ -78,9 +76,9 @@ min func(int, int) int
     Plain -> b2
 ```
 
-These values will then be incorporated into the dataflow, denoting that v12 is less than v8 (because the positive branch was taken) and v9 is less than or equal v7 (because the negative branch was taken). Phis with multiple predecessors combine these orderings. v13 in the above example will be less than v8 and less than or equal v7.
+These values will then be incorporated into the dataflow, denoting that v12 is less than v8 (because the positive branch was taken) and v9 is less than or equal v7 (because the negative branch was taken). Phis with multiple predecessors combine these orderings and the range information they denote. v13 in the above example will be less than v8 and less than or equal v7.
 
-Instead of using the poset data structure for checking whether constraints are consistent after a branch, we can now perform the depth-first search directly on the use-def chain, since it now encodes orderings. This avoids having to build the posets DAG and removes the need for checkpointing and restoring. More on this later in the section about the constraint system.
+Instead of using the poset data structure for checking whether constraints are consistent after a branch, we can now perform the depth-first search directly on the use-def chain, since it now encodes orderings. This avoids having to build the posets DAG and removes the need for checkpointing and restoring.
 
 ## Range analysis
 
@@ -91,8 +89,16 @@ For range analysis, I propose that we use a dataflow solution to propagate range
 
 ### Widening/narrowing
 
-While doing our dataflow analysis, we might find the need to revisit a value. Consider the following eSSA snippet:
+While doing our dataflow analysis, we might find the need to revisit a value. Consider the following code:
 
+```
+s := 0
+for i := 0; i < 200; i++ {
+  s += i
+}
+return s
+```
+Which turns into the following eSSA code:
 ```
 b1:
     (?) v7 = Const64 <int> [0] (i[int], s[int])
@@ -114,11 +120,13 @@ b1:
     Ret v19
 ```
 
-Here, we will focus on v8 and v18, two versions of our induction variable. During the initial stage of our solution, we will find v8 to have [0,0] as a range (because v16 is yet to be visited). This value will flow through v18 [0,0], v16 [1,1] and then finally back to v8. If we naively update our range to the union of v7 and v16 ([0,1]), we will find ourself revisiting this loop until our Less64 conditional restrains our range, visiting this loop 200 times.
+Here, we will focus on v8 and v18, two versions of our induction variable. During the initial stage of our solution, we will find v8 to have `[0,0]` as a range (because v16 is yet to be visited). This value will flow through v18 `[0,0]`, v16 `[1,1]` and then finally back to v8. If we naively update our range to the union of v7 and v16 `[0,1]`, we will find ourself revisiting this loop until our Less64 conditional restrains our range, visiting this loop 200 times.
 
-To solve this problem, we employ widening. Whenever we revisit a value, we'll inspect in which ways the bounds of our range grow. For our worked example, the second visit of v8 indicates a growing upper bound. With the initial state, the range will then come out to [0,inf]. This will flow through the conditional at v10 and be narrowed to [0,199].
+To solve this problem, we employ widening. Whenever we revisit a value, we'll inspect in which ways the bounds of our range grow. For our worked example, the second visit of v8 indicates a growing upper bound. With the initial state, the range will then come out to `[0,inf]`. This will flow through the conditional at v10 and be narrowed to `[0,199]`.
 
 In practice, this means that we will visit values twice. Once to initialize the base case or discover the growth of a variable, and once to propagate the widened value.
+
+Note that `s` (v21) in our example gets a similar treatment to `i`, progressing through v21`[0,0]`, v13`[1,1]`, v21`[0,inf]` (because of widening), v13`[-inf,inf]` (because of overflow) and then finally v21`[-inf,inf]`. Calculating the final value of `s` is possible with a scalar evolution pass, but outside the scope of this proposal.
 
 ### Bias towards strongly connected components during solve
 
@@ -134,7 +142,7 @@ Note that our current loop nesting forest only handles reducible CFGs and when a
 
 Range analysis by itself is fairly limited about what it can do as far as eliminating bounds checks. Since the length of a slice is initially unknown and come from outside context (for example, a slice being passed as a parameter to a function), numerical methods can only do so much. The vast majority of bounds checks that are eliminated currently happen by finding a check unsatisfiable via the partially ordered set data-structure (the poset).
 
-eSSA allows us to represent these orderings directly in the structure of the code. Here we take inspiration from the [ABCD algorithm](https://dl.acm.org/doi/10.1145/358438.349342). In ABCD, the implementors eliminate bounds checks based on finding the shortest path through a graph based on an eSSA construction with constants appearing as weights. Since we have done range analysis before this point, constants can be propagated and we can fold weights, terminating the search early when we encounter phi nodes that have have been widened.
+eSSA allows us to represent these orderings directly in the structure of the code. Here we take inspiration from the [ABCD algorithm](https://dl.acm.org/doi/10.1145/358438.349342). In ABCD, the implementors eliminate bounds checks based on finding the shortest path through a graph based on an eSSA construction with constants appearing as weights. Since we have done range analysis before this point, constants can be propagated and we can fold those weights. Additionally, because the meet operator of phi nodes is defined as a max, whenever we encounter a value who's upper bound has been widened, we know that we can terminate the search for that particular subgraph.
 
 ## drawbacks/challenges
 
@@ -153,4 +161,4 @@ The DAG search of the poset goes from only considering values that have been exp
   being enabled/disabled and their impact on compilation speed and precision.
 - ABCD: eliminating array bounds checks on demand [[link](https://dl.acm.org/doi/10.1145/358438.349342)]
 
-  Uses eSSA for constructing a constraint system that looks a lot like ours.
+  The main inspiration for the new constraint system.
